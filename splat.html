@@ -1,0 +1,893 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>3DGS Luigi — Gaussian Splat Renderer</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { background:#111; color:#eee; font-family:-apple-system,sans-serif; overflow:hidden; }
+canvas { width:100vw; height:100vh; display:block; }
+#controls {
+  position:absolute; top:10px; right:10px; width:280px;
+  background:rgba(20,20,20,0.92); border-radius:8px; padding:12px;
+  max-height:95vh; overflow-y:auto; font-size:13px; border:1px solid #333;
+}
+#controls h2 { font-size:15px; margin-bottom:8px; color:#7af; }
+.part { margin-bottom:2px; padding:4px 8px; border-radius:6px; border:1px solid #333; }
+.part-header { display:flex; align-items:center; gap:6px; cursor:pointer; user-select:none; }
+.part-swatch { width:12px; height:12px; border-radius:3px; border:1px solid #555; flex-shrink:0; }
+.part-name { font-weight:600; font-size:11px; flex:1; }
+.part-count { color:#888; font-size:10px; }
+.sliders { display:none; margin-top:4px; }
+.part.open .sliders { display:block; }
+.slider-row { display:flex; align-items:center; gap:4px; margin:2px 0; }
+.slider-row label { width:18px; font-size:10px; color:#aaa; text-align:right; }
+.slider-row input[type=range] { flex:1; accent-color:#7af; height:12px; }
+.slider-row .val { width:30px; font-size:9px; color:#888; text-align:right; }
+button.ctrl-btn {
+  width:100%; padding:5px; margin-top:3px; background:#333; border:1px solid #444;
+  color:#eee; border-radius:4px; cursor:pointer; font-size:11px;
+}
+button.ctrl-btn:hover { background:#444; }
+#anim-section { margin-top:6px; padding-top:6px; border-top:1px solid #333; }
+#anim-section h3 { font-size:12px; color:#7af; margin-bottom:4px; }
+.anim-btn {
+  padding:4px 8px; margin:2px; background:#335; border:1px solid #557;
+  color:#aaf; border-radius:4px; cursor:pointer; font-size:11px;
+}
+.anim-btn:hover { background:#447; }
+.anim-btn.active { background:#557; border-color:#77a; }
+#info { position:absolute; bottom:10px; left:10px; font-size:11px; color:#888; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="controls">
+  <h2>Luigi Splat</h2>
+  <div id="parts-list"></div>
+  <button class="ctrl-btn" onclick="resetAll()">Reset All</button>
+  <div id="anim-section">
+    <h3>Animations</h3>
+    <button class="anim-btn" onclick="toggleAnim('walk')">Walk</button>
+    <button class="anim-btn" onclick="toggleAnim('wave')">Wave</button>
+    <button class="anim-btn" onclick="toggleAnim('dance')">Dance</button>
+  </div>
+</div>
+<div id="info">Loading...</div>
+
+<script>
+// ═══════════════════════════════════════════════════════════════════════
+// MATH UTILITIES
+// ═══════════════════════════════════════════════════════════════════════
+
+function vec3Sub(a, b) { return [a[0]-b[0], a[1]-b[1], a[2]-b[2]]; }
+function vec3Dot(a, b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
+function vec3Cross(a, b) {
+  return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+}
+function vec3Normalize(v) {
+  const l = Math.sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]);
+  return l > 1e-10 ? [v[0]/l, v[1]/l, v[2]/l] : [0,0,1];
+}
+
+// Column-major 4x4 matrices
+function mat4Identity() { return [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; }
+
+function mat4LookAt(eye, target, up) {
+  const f = vec3Normalize(vec3Sub(target, eye));
+  const r = vec3Normalize(vec3Cross(f, up));
+  const u = vec3Cross(r, f);
+  return [
+    r[0], u[0], -f[0], 0,
+    r[1], u[1], -f[1], 0,
+    r[2], u[2], -f[2], 0,
+    -vec3Dot(r,eye), -vec3Dot(u,eye), vec3Dot(f,eye), 1
+  ];
+}
+
+function mat4Perspective(fovy, aspect, near, far) {
+  const f = 1.0 / Math.tan(fovy / 2);
+  const nf = 1 / (near - far);
+  return [
+    f/aspect, 0, 0, 0,
+    0, f, 0, 0,
+    0, 0, (far+near)*nf, -1,
+    0, 0, 2*far*near*nf, 0
+  ];
+}
+
+function mat4Translate(tx, ty, tz) {
+  return [1,0,0,0, 0,1,0,0, 0,0,1,0, tx,ty,tz,1];
+}
+function mat4RotateX(rad) {
+  const c = Math.cos(rad), s = Math.sin(rad);
+  return [1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1];
+}
+function mat4RotateY(rad) {
+  const c = Math.cos(rad), s = Math.sin(rad);
+  return [c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1];
+}
+function mat4RotateZ(rad) {
+  const c = Math.cos(rad), s = Math.sin(rad);
+  return [c,s,0,0, -s,c,0,0, 0,0,1,0, 0,0,0,1];
+}
+
+function mat4Mul(a, b) {
+  const r = new Array(16);
+  for (let i = 0; i < 4; i++) {
+    for (let j = 0; j < 4; j++) {
+      r[j*4+i] = a[i]*b[j*4] + a[4+i]*b[j*4+1] + a[8+i]*b[j*4+2] + a[12+i]*b[j*4+3];
+    }
+  }
+  return r;
+}
+
+function mat4Apply(m, x, y, z) {
+  return [
+    m[0]*x + m[4]*y + m[8]*z + m[12],
+    m[1]*x + m[5]*y + m[9]*z + m[13],
+    m[2]*x + m[6]*y + m[10]*z + m[14],
+  ];
+}
+
+// Extract upper-left 3x3 rotation from column-major mat4
+function mat4GetRot3(m) {
+  return [m[0],m[1],m[2], m[4],m[5],m[6], m[8],m[9],m[10]];
+}
+
+// Quaternion (w,x,y,z) to 3x3 rotation matrix (column-major)
+function quatToMat3(q) {
+  const [w,x,y,z] = q;
+  const x2=x+x, y2=y+y, z2=z+z;
+  const xx=x*x2, xy=x*y2, xz=x*z2;
+  const yy=y*y2, yz=y*z2, zz=z*z2;
+  const wx=w*x2, wy=w*y2, wz=w*z2;
+  return [
+    1-yy-zz, xy+wz,   xz-wy,
+    xy-wz,   1-xx-zz, yz+wx,
+    xz+wy,   yz-wx,   1-xx-yy
+  ];
+}
+
+// 3x3 matrix multiply (column-major: m[col*3+row])
+function mat3Mul(a, b) {
+  const r = new Array(9);
+  for (let i = 0; i < 3; i++) {
+    for (let j = 0; j < 3; j++) {
+      r[j*3+i] = a[i]*b[j*3] + a[3+i]*b[j*3+1] + a[6+i]*b[j*3+2];
+    }
+  }
+  return r;
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// ORBIT CAMERA
+// ═══════════════════════════════════════════════════════════════════════
+
+const camera = {
+  theta: -0.5,    // azimuth (radians)
+  phi: 1.2,       // polar angle from Y-up (radians, 0=top, PI=bottom)
+  distance: 2.0,
+  target: [0, 0, 0],
+  fovy: Math.PI / 4,
+  near: 0.01,
+  far: 100,
+
+  getEye() {
+    const sp = Math.sin(this.phi);
+    return [
+      this.target[0] + this.distance * sp * Math.sin(this.theta),
+      this.target[1] + this.distance * Math.cos(this.phi),
+      this.target[2] + this.distance * sp * Math.cos(this.theta),
+    ];
+  },
+  getViewMatrix() {
+    return mat4LookAt(this.getEye(), this.target, [0,1,0]);
+  },
+  getProjMatrix(aspect) {
+    return mat4Perspective(this.fovy, aspect, this.near, this.far);
+  },
+  getFocal(height) {
+    return height / (2 * Math.tan(this.fovy / 2));
+  }
+};
+
+// Mouse controls
+let isDragging = false, lastMX = 0, lastMY = 0;
+const canvas = document.getElementById('c');
+
+canvas.addEventListener('mousedown', e => {
+  isDragging = true; lastMX = e.clientX; lastMY = e.clientY;
+});
+window.addEventListener('mousemove', e => {
+  if (!isDragging) return;
+  const dx = e.clientX - lastMX, dy = e.clientY - lastMY;
+  lastMX = e.clientX; lastMY = e.clientY;
+  camera.theta -= dx * 0.005;
+  camera.phi = Math.max(0.1, Math.min(Math.PI - 0.1, camera.phi + dy * 0.005));
+  needsRender = true;
+});
+window.addEventListener('mouseup', () => isDragging = false);
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  camera.distance *= 1 + e.deltaY * 0.001;
+  camera.distance = Math.max(0.3, Math.min(10, camera.distance));
+  needsRender = true;
+}, { passive: false });
+
+// ═══════════════════════════════════════════════════════════════════════
+// WEBGL SETUP
+// ═══════════════════════════════════════════════════════════════════════
+
+const gl = canvas.getContext('webgl2', { antialias: false, premultipliedAlpha: false });
+
+const VS = `#version 300 es
+precision highp float;
+in vec2 a_quad;
+in vec2 a_center;
+in vec3 a_covInv;
+in vec3 a_color;
+in float a_opacity;
+in float a_radius;
+uniform vec2 u_viewport;
+out vec2 v_offset;
+out vec3 v_covInv;
+out vec3 v_color;
+out float v_opacity;
+void main() {
+  v_offset = a_quad * a_radius;
+  vec2 screenPos = a_center + v_offset;
+  vec2 ndc = (screenPos / u_viewport) * 2.0 - 1.0;
+  ndc.y = -ndc.y;
+  gl_Position = vec4(ndc, 0.0, 1.0);
+  v_covInv = a_covInv;
+  v_color = a_color;
+  v_opacity = a_opacity;
+}`;
+
+const FS = `#version 300 es
+precision highp float;
+in vec2 v_offset;
+in vec3 v_covInv;
+in vec3 v_color;
+in float v_opacity;
+out vec4 fragColor;
+void main() {
+  float maha = v_covInv.x * v_offset.x * v_offset.x +
+               2.0 * v_covInv.y * v_offset.x * v_offset.y +
+               v_covInv.z * v_offset.y * v_offset.y;
+  float alpha = v_opacity * exp(-0.5 * maha);
+  if (alpha < 0.004) discard;
+  fragColor = vec4(v_color * alpha, alpha);
+}`;
+
+function compileShader(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+    throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+
+const prog = gl.createProgram();
+gl.attachShader(prog, compileShader(gl.VERTEX_SHADER, VS));
+gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS))
+  throw new Error(gl.getProgramInfoLog(prog));
+gl.useProgram(prog);
+
+const loc = {
+  quad: gl.getAttribLocation(prog, 'a_quad'),
+  center: gl.getAttribLocation(prog, 'a_center'),
+  covInv: gl.getAttribLocation(prog, 'a_covInv'),
+  color: gl.getAttribLocation(prog, 'a_color'),
+  opacity: gl.getAttribLocation(prog, 'a_opacity'),
+  radius: gl.getAttribLocation(prog, 'a_radius'),
+  viewport: gl.getUniformLocation(prog, 'u_viewport'),
+};
+
+// Quad vertices: 4 corners, 2 triangles
+const quadVerts = new Float32Array([-1,-1, 1,-1, 1,1, -1,1]);
+const quadIdx = new Uint16Array([0,1,2, 0,2,3]);
+
+const quadVB = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, quadVB);
+gl.bufferData(gl.ARRAY_BUFFER, quadVerts, gl.STATIC_DRAW);
+
+const quadIB = gl.createBuffer();
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, quadIB);
+gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, quadIdx, gl.STATIC_DRAW);
+
+// Instance buffer (filled per frame)
+const INST_STRIDE = 10; // center(2) + covInv(3) + color(3) + opacity(1) + radius(1)
+const instBuf = gl.createBuffer();
+
+// VAO
+const vao = gl.createVertexArray();
+gl.bindVertexArray(vao);
+
+// Quad vertices (per-vertex)
+gl.bindBuffer(gl.ARRAY_BUFFER, quadVB);
+gl.enableVertexAttribArray(loc.quad);
+gl.vertexAttribPointer(loc.quad, 2, gl.FLOAT, false, 0, 0);
+
+// Instance attributes
+gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
+const F = 4; // sizeof float
+gl.enableVertexAttribArray(loc.center);
+gl.vertexAttribPointer(loc.center, 2, gl.FLOAT, false, INST_STRIDE*F, 0);
+gl.vertexAttribDivisor(loc.center, 1);
+
+gl.enableVertexAttribArray(loc.covInv);
+gl.vertexAttribPointer(loc.covInv, 3, gl.FLOAT, false, INST_STRIDE*F, 2*F);
+gl.vertexAttribDivisor(loc.covInv, 1);
+
+gl.enableVertexAttribArray(loc.color);
+gl.vertexAttribPointer(loc.color, 3, gl.FLOAT, false, INST_STRIDE*F, 5*F);
+gl.vertexAttribDivisor(loc.color, 1);
+
+gl.enableVertexAttribArray(loc.opacity);
+gl.vertexAttribPointer(loc.opacity, 1, gl.FLOAT, false, INST_STRIDE*F, 8*F);
+gl.vertexAttribDivisor(loc.opacity, 1);
+
+gl.enableVertexAttribArray(loc.radius);
+gl.vertexAttribPointer(loc.radius, 1, gl.FLOAT, false, INST_STRIDE*F, 9*F);
+gl.vertexAttribDivisor(loc.radius, 1);
+
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, quadIB);
+gl.bindVertexArray(null);
+
+// Blend: premultiplied alpha, no depth test (we sort manually)
+gl.enable(gl.BLEND);
+gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+gl.disable(gl.DEPTH_TEST);
+
+// ═══════════════════════════════════════════════════════════════════════
+// DATA
+// ═══════════════════════════════════════════════════════════════════════
+
+let N = 0;
+let origPositions;   // Float32Array N×3
+let origScales;      // Float32Array N×3
+let origRotations;   // Float32Array N×4 (w,x,y,z)
+let origOpacities;   // Float32Array N
+let origColors;      // Float32Array N×3
+let communityIds;    // Int32Array N
+let skeleton, skeletonLabels, rootCid;
+let meta;            // recomputed from original positions
+
+// Transformed per frame
+let worldPositions;  // Float32Array N×3
+let worldRot3;       // Array[N] of 9-element mat3 (bone rotation for each point)
+
+// Animation state
+let partRotations = {};
+let skinInfluences;
+let P = {};          // label → cid
+let activeAnim = null, animFrame = null;
+let needsRender = true;
+let needsPoseUpdate = true;
+let instData;        // Float32Array for instance buffer
+let sortIndices;     // Uint32Array for depth sort
+
+async function loadData() {
+  const info = document.getElementById('info');
+  info.textContent = 'Loading Gaussian data...';
+
+  const [posB, scaB, rotB, opaB, colB, cidB, skelR] = await Promise.all([
+    fetch('gaussian_positions.bin').then(r => r.arrayBuffer()),
+    fetch('gaussian_scales.bin').then(r => r.arrayBuffer()),
+    fetch('gaussian_rotations.bin').then(r => r.arrayBuffer()),
+    fetch('gaussian_opacities.bin').then(r => r.arrayBuffer()),
+    fetch('gaussian_colors.bin').then(r => r.arrayBuffer()),
+    fetch('puppet_communities.bin').then(r => r.arrayBuffer()),
+    fetch('skeleton.json').then(r => r.json()),
+  ]);
+
+  origPositions = new Float32Array(posB);
+  origScales = new Float32Array(scaB);
+  origRotations = new Float32Array(rotB);
+  origOpacities = new Float32Array(opaB);
+  origColors = new Float32Array(colB);
+  communityIds = new Int32Array(cidB);
+  N = origOpacities.length;
+
+  skeleton = skelR.skeleton;
+  skeletonLabels = skelR.labels || {};
+  rootCid = skelR.root;
+
+  worldPositions = new Float32Array(N * 3);
+  worldRot3 = new Array(N);
+  instData = new Float32Array(N * INST_STRIDE);
+  sortIndices = new Uint32Array(N);
+
+  // Recompute community metadata from original positions
+  recomputeMeta();
+
+  // Build label map, skin weights
+  for (const cid in skeleton) partRotations[cid] = { rx:0, ry:0, rz:0 };
+  for (const [cid, label] of Object.entries(skeletonLabels)) P[label] = cid;
+  computeSkinWeights();
+  buildControls();
+
+  info.textContent = `${N} splats loaded`;
+  needsPoseUpdate = true;
+  needsRender = true;
+  requestAnimationFrame(renderLoop);
+}
+
+// Recompute centroids and joints from original positions + communities
+function recomputeMeta() {
+  const communities = {};
+  // Accumulate
+  for (let i = 0; i < N; i++) {
+    const c = communityIds[i];
+    if (!communities[c]) communities[c] = { sx:0, sy:0, sz:0, count:0 };
+    const o = communities[c];
+    o.sx += origPositions[i*3];
+    o.sy += origPositions[i*3+1];
+    o.sz += origPositions[i*3+2];
+    o.count++;
+  }
+  meta = { n: N, communities: {} };
+  for (const c in communities) {
+    const o = communities[c];
+    meta.communities[c] = {
+      centroid: [o.sx/o.count, o.sy/o.count, o.sz/o.count],
+      count: o.count,
+      color: [128, 128, 128], // placeholder
+    };
+  }
+  // Update skeleton centroids
+  for (const cid in skeleton) {
+    if (meta.communities[cid]) {
+      skeleton[cid].centroid = meta.communities[cid].centroid;
+    }
+    // Recompute joints as midpoint between parent and child centroids
+    if (skeleton[cid].parent !== null) {
+      const pc = meta.communities[skeleton[cid].parent]?.centroid;
+      const cc = meta.communities[cid]?.centroid;
+      if (pc && cc) {
+        skeleton[cid].joint = [(pc[0]+cc[0])/2, (pc[1]+cc[1])/2, (pc[2]+cc[2])/2];
+      }
+    }
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// SKELETON FK + LBS (same logic as puppet index.html)
+// ═══════════════════════════════════════════════════════════════════════
+
+function computeWorldTransforms() {
+  const transforms = {};
+  function walk(cid, parentTransform) {
+    const node = skeleton[cid];
+    const rot = partRotations[cid];
+    const pivot = node.joint || node.centroid;
+    const rx = rot.rx * Math.PI / 180;
+    const ry = rot.ry * Math.PI / 180;
+    const rz = rot.rz * Math.PI / 180;
+    const local = mat4Mul(
+      mat4Translate(pivot[0], pivot[1], pivot[2]),
+      mat4Mul(mat4RotateZ(rz), mat4Mul(mat4RotateY(ry), mat4Mul(mat4RotateX(rx),
+        mat4Translate(-pivot[0], -pivot[1], -pivot[2])
+      )))
+    );
+    const world = mat4Mul(parentTransform, local);
+    transforms[cid] = world;
+    for (const child of node.children) walk(String(child), world);
+  }
+  walk(String(rootCid), mat4Identity());
+  return transforms;
+}
+
+function computeSkinWeights() {
+  skinInfluences = new Array(N);
+  const joints = [];
+  for (const cid in skeleton) {
+    const node = skeleton[cid];
+    if (node.joint && node.parent !== null) {
+      const j = node.joint, c = node.centroid;
+      const dx = c[0]-j[0], dy = c[1]-j[1], dz = c[2]-j[2];
+      joints.push({
+        childCid: cid, parentCid: String(node.parent),
+        pos: j, boneLen: Math.sqrt(dx*dx + dy*dy + dz*dz),
+      });
+    }
+  }
+  for (let i = 0; i < N; i++) {
+    const ox = origPositions[i*3], oy = origPositions[i*3+1], oz = origPositions[i*3+2];
+    const ownCid = String(communityIds[i]);
+    const weights = {}; weights[ownCid] = 1.0;
+    for (const joint of joints) {
+      const dx = ox-joint.pos[0], dy = oy-joint.pos[1], dz = oz-joint.pos[2];
+      const dist = Math.sqrt(dx*dx + dy*dy + dz*dz);
+      const radius = joint.boneLen * 1.5;
+      if (dist < radius) {
+        const t = dist / radius;
+        const influence = 1.0 - t*t*(3.0-2.0*t);
+        if (ownCid === joint.childCid) {
+          weights[joint.parentCid] = (weights[joint.parentCid]||0) + influence;
+        } else if (ownCid === joint.parentCid) {
+          weights[joint.childCid] = (weights[joint.childCid]||0) + influence;
+        }
+      }
+    }
+    const total = Object.values(weights).reduce((a,b) => a+b, 0);
+    const result = [];
+    for (const [cid, w] of Object.entries(weights)) {
+      const nw = w / total;
+      if (nw > 0.01) result.push({ cid, weight: nw });
+    }
+    skinInfluences[i] = result;
+  }
+}
+
+// Apply bone transforms to positions AND rotations
+function applyBoneTransforms() {
+  const transforms = computeWorldTransforms();
+
+  for (let i = 0; i < N; i++) {
+    const ox = origPositions[i*3], oy = origPositions[i*3+1], oz = origPositions[i*3+2];
+
+    // Blend positions (LBS)
+    let fx = 0, fy = 0, fz = 0;
+    let dominantCid = skinInfluences[i][0].cid;
+    let maxW = 0;
+    for (const { cid, weight } of skinInfluences[i]) {
+      const m = transforms[cid];
+      if (!m) continue;
+      const [tx, ty, tz] = mat4Apply(m, ox, oy, oz);
+      fx += weight * tx;
+      fy += weight * ty;
+      fz += weight * tz;
+      if (weight > maxW) { maxW = weight; dominantCid = cid; }
+    }
+    worldPositions[i*3] = fx;
+    worldPositions[i*3+1] = fy;
+    worldPositions[i*3+2] = fz;
+
+    // Use dominant bone's rotation for the Gaussian orientation
+    const m = transforms[dominantCid];
+    worldRot3[i] = m ? mat4GetRot3(m) : [1,0,0, 0,1,0, 0,0,1];
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// GAUSSIAN PROJECTION
+// ═══════════════════════════════════════════════════════════════════════
+
+function projectGaussians() {
+  const W = canvas.width, H = canvas.height;
+  const viewMat = camera.getViewMatrix();
+  const focal = camera.getFocal(H);
+  const V = mat4GetRot3(viewMat); // view rotation 3x3
+
+  // Depth array for sorting
+  const depths = new Float32Array(N);
+
+  for (let i = 0; i < N; i++) {
+    // Transform position to view space
+    const px = worldPositions[i*3], py = worldPositions[i*3+1], pz = worldPositions[i*3+2];
+    const tx = viewMat[0]*px + viewMat[4]*py + viewMat[8]*pz + viewMat[12];
+    const ty = viewMat[1]*px + viewMat[5]*py + viewMat[9]*pz + viewMat[13];
+    const tz = viewMat[2]*px + viewMat[6]*py + viewMat[10]*pz + viewMat[14];
+
+    depths[i] = tz;
+
+    // Skip if behind camera
+    if (tz > -0.01) {
+      instData[i * INST_STRIDE + 9] = 0; // radius = 0 → invisible
+      continue;
+    }
+
+    // Project center to pixels
+    const invZ = -1.0 / tz;
+    const cx = focal * tx * invZ + W * 0.5;
+    const cy = H * 0.5 - focal * ty * invZ;
+
+    // Build 3D covariance: R_combined * diag(s²) * R_combined^T
+    // R_combined = worldRot3[i] (bone rotation) * quatToMat3(origRotation)
+    const s0 = origScales[i*3], s1 = origScales[i*3+1], s2 = origScales[i*3+2];
+    const gq = [origRotations[i*4], origRotations[i*4+1], origRotations[i*4+2], origRotations[i*4+3]];
+    const Rg = quatToMat3(gq);
+    const Rb = worldRot3[i];
+    const M = mat3Mul(Rb, Rg); // combined rotation
+
+    // Σ = M * diag(s²) * M^T
+    // Since M is column-major: M[col*3+row], columns are M[:,0], M[:,1], M[:,2]
+    // Σ = s0² * col0*col0^T + s1² * col1*col1^T + s2² * col2*col2^T
+    const s0sq = s0*s0, s1sq = s1*s1, s2sq = s2*s2;
+    const cov3d_00 = s0sq*M[0]*M[0] + s1sq*M[3]*M[3] + s2sq*M[6]*M[6];
+    const cov3d_01 = s0sq*M[0]*M[1] + s1sq*M[3]*M[4] + s2sq*M[6]*M[7];
+    const cov3d_02 = s0sq*M[0]*M[2] + s1sq*M[3]*M[5] + s2sq*M[6]*M[8];
+    const cov3d_11 = s0sq*M[1]*M[1] + s1sq*M[4]*M[4] + s2sq*M[7]*M[7];
+    const cov3d_12 = s0sq*M[1]*M[2] + s1sq*M[4]*M[5] + s2sq*M[7]*M[8];
+    const cov3d_22 = s0sq*M[2]*M[2] + s1sq*M[5]*M[5] + s2sq*M[8]*M[8];
+
+    // Transform covariance to camera space: Σ_cam = V * Σ * V^T
+    // V is view rotation 3x3 (column-major)
+    // t = V * Σ (3×3 × 3×3)
+    const t00 = V[0]*cov3d_00 + V[3]*cov3d_01 + V[6]*cov3d_02;
+    const t01 = V[0]*cov3d_01 + V[3]*cov3d_11 + V[6]*cov3d_12;
+    const t02 = V[0]*cov3d_02 + V[3]*cov3d_12 + V[6]*cov3d_22;
+    const t10 = V[1]*cov3d_00 + V[4]*cov3d_01 + V[7]*cov3d_02;
+    const t11 = V[1]*cov3d_01 + V[4]*cov3d_11 + V[7]*cov3d_12;
+    const t12 = V[1]*cov3d_02 + V[4]*cov3d_12 + V[7]*cov3d_22;
+    const t20 = V[2]*cov3d_00 + V[5]*cov3d_01 + V[8]*cov3d_02;
+    const t21 = V[2]*cov3d_01 + V[5]*cov3d_11 + V[8]*cov3d_12;
+    const t22 = V[2]*cov3d_02 + V[5]*cov3d_12 + V[8]*cov3d_22;
+    // Σ_cam = t * V^T
+    const sc00 = t00*V[0] + t01*V[3] + t02*V[6];
+    const sc01 = t00*V[1] + t01*V[4] + t02*V[7];
+    const sc02 = t00*V[2] + t01*V[5] + t02*V[8];
+    const sc11 = t10*V[1] + t11*V[4] + t12*V[7];
+    const sc12 = t10*V[2] + t11*V[5] + t12*V[8];
+    const sc22 = t20*V[2] + t21*V[5] + t22*V[8];
+
+    // Jacobian of perspective projection
+    const rtz = invZ; // 1/(-tz) = -1/tz → but we need 1/tz for standard formulation
+    // Actually tz is negative (in front of camera), so -tz is positive distance
+    const focalOverZ = focal * invZ; // focal / (-tz)
+    const j00 = focalOverZ;
+    const j02 = focal * tx * invZ * invZ; // Note sign: d(px)/d(tz) = -focal*tx/tz²
+    const j11 = -focalOverZ; // negative because screen Y is flipped
+    const j12 = -focal * ty * invZ * invZ;
+
+    // Σ_2d = J * Σ_cam * J^T  (J is 2×3: [[j00,0,j02],[0,j11,j12]])
+    // Row 0 of J*Σ_cam: j00*sc_row0 + j02*sc_row2
+    const a0 = j00*sc00 + j02*sc02;
+    const a1 = j00*sc01 + j02*sc12;
+    const a2 = j00*sc02 + j02*sc22;
+    const b0 = j11*sc01 + j12*sc02;
+    const b1 = j11*sc11 + j12*sc12;
+    const b2 = j11*sc12 + j12*sc22;
+
+    // Σ_2d = [J*Σ_cam] * J^T
+    let cov_a = a0*j00 + a2*j02;
+    let cov_b = a1*j11 + a2*j12;
+    let cov_c = b1*j11 + b2*j12;
+
+    // Add small regularization for numerical stability
+    cov_a += 0.3;
+    cov_c += 0.3;
+
+    // Eigenvalues for quad size
+    const trace = cov_a + cov_c;
+    const det = cov_a * cov_c - cov_b * cov_b;
+    const disc = Math.sqrt(Math.max(0, trace * trace * 0.25 - det));
+    const lambda1 = trace * 0.5 + disc;
+    const maxRadius = Math.ceil(3.0 * Math.sqrt(Math.max(0, lambda1)));
+
+    // Inverse of 2D covariance
+    const invDet = 1.0 / Math.max(det, 1e-10);
+    const inv_a = cov_c * invDet;
+    const inv_b = -cov_b * invDet;
+    const inv_c = cov_a * invDet;
+
+    const off = i * INST_STRIDE;
+    instData[off]   = cx;
+    instData[off+1] = cy;
+    instData[off+2] = inv_a;
+    instData[off+3] = inv_b;
+    instData[off+4] = inv_c;
+    instData[off+5] = origColors[i*3];
+    instData[off+6] = origColors[i*3+1];
+    instData[off+7] = origColors[i*3+2];
+    instData[off+8] = origOpacities[i];
+    instData[off+9] = maxRadius;
+  }
+
+  // Sort by depth (back to front: most negative tz first)
+  for (let i = 0; i < N; i++) sortIndices[i] = i;
+  sortIndices.sort((a, b) => depths[a] - depths[b]);
+
+  // Reorder instance data by sort order
+  const sorted = new Float32Array(N * INST_STRIDE);
+  for (let i = 0; i < N; i++) {
+    const src = sortIndices[i] * INST_STRIDE;
+    const dst = i * INST_STRIDE;
+    for (let j = 0; j < INST_STRIDE; j++) sorted[dst+j] = instData[src+j];
+  }
+
+  return sorted;
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// RENDER LOOP
+// ═══════════════════════════════════════════════════════════════════════
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = window.innerWidth, h = window.innerHeight;
+  canvas.width = w * dpr;
+  canvas.height = h * dpr;
+  canvas.style.width = w + 'px';
+  canvas.style.height = h + 'px';
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  needsRender = true;
+}
+window.addEventListener('resize', resize);
+resize();
+
+function renderLoop() {
+  if (needsPoseUpdate) {
+    applyBoneTransforms();
+    needsPoseUpdate = false;
+    needsRender = true;
+  }
+
+  if (needsRender && N > 0) {
+    const sorted = projectGaussians();
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, sorted, gl.DYNAMIC_DRAW);
+
+    gl.clearColor(0.067, 0.067, 0.067, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    gl.useProgram(prog);
+    gl.uniform2f(loc.viewport, canvas.width, canvas.height);
+
+    gl.bindVertexArray(vao);
+    gl.drawElementsInstanced(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0, N);
+    gl.bindVertexArray(null);
+
+    needsRender = false;
+  }
+
+  requestAnimationFrame(renderLoop);
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// ANIMATIONS (same as puppet)
+// ═══════════════════════════════════════════════════════════════════════
+
+function setRot(label, rx, ry, rz) {
+  const cid = P[label];
+  if (cid && partRotations[cid]) {
+    if (rx !== undefined) partRotations[cid].rx = rx;
+    if (ry !== undefined) partRotations[cid].ry = ry;
+    if (rz !== undefined) partRotations[cid].rz = rz;
+  }
+}
+
+function resetTransformsQuiet() {
+  for (const cid in partRotations) partRotations[cid] = { rx:0, ry:0, rz:0 };
+}
+
+function resetAll() {
+  resetTransformsQuiet();
+  activeAnim = null;
+  if (animFrame) cancelAnimationFrame(animFrame);
+  document.querySelectorAll('.anim-btn').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('input[type=range]').forEach(s => {
+    s.value = 0;
+    s.nextElementSibling.textContent = "0\u00b0";
+  });
+  needsPoseUpdate = true;
+}
+
+function toggleAnim(name) {
+  if (activeAnim === name) { resetAll(); return; }
+  activeAnim = name;
+  document.querySelectorAll('.anim-btn').forEach(b =>
+    b.classList.toggle('active', b.textContent.toLowerCase() === name));
+  const t0 = performance.now();
+  function tick() {
+    if (activeAnim !== name) return;
+    const t = (performance.now() - t0) / 1000;
+    animFunctions[name](t);
+    needsPoseUpdate = true;
+    // Update sliders
+    for (const cid in partRotations) {
+      const rot = partRotations[cid];
+      document.querySelectorAll(`input[data-cid="${cid}"]`).forEach(s => {
+        const axis = s.dataset.axis;
+        s.value = rot[axis];
+        s.nextElementSibling.textContent = Math.round(rot[axis]) + "\u00b0";
+      });
+    }
+    animFrame = requestAnimationFrame(tick);
+  }
+  tick();
+}
+
+const animFunctions = {
+  wave(t) {
+    resetTransformsQuiet();
+    // Arm out at 45° up and to the right (his right = viewer's left)
+    setRot("R_upper_arm", -20, 0, 45);
+    // Wave forearm side-to-side at elbow
+    setRot("R_forearm", 0, 0, Math.sin(t*5)*20);
+    setRot("lower_torso", 0, 0, Math.sin(t*2)*3);
+  },
+  walk(t) {
+    resetTransformsQuiet();
+    const f = 2.5, ls = Math.sin(t*f)*25;
+    setRot("L_thigh", ls, 0, 0);
+    setRot("R_knee", -ls, 0, 0);
+    setRot("L_knee", -Math.max(0,-ls)*0.8, 0, 0);
+    setRot("R_shin", -Math.max(0,ls)*0.8, 0, 0);
+    setRot("L_upper_arm", -ls*0.5, 0, 0);
+    setRot("R_upper_arm", ls*0.5, 0, 0);
+    setRot("L_forearm", -Math.max(0,ls)*0.3, 0, 0);
+    setRot("R_forearm", -Math.max(0,-ls)*0.3, 0, 0);
+    setRot("lower_torso", 0, 0, Math.sin(t*f)*3);
+    setRot("torso", 0, 0, Math.sin(t*f+0.3)*2);
+  },
+  dance(t) {
+    resetTransformsQuiet();
+    setRot("lower_torso", 0, 0, Math.sin(t*2)*8);
+    setRot("torso", Math.sin(t*2)*4, 0, Math.sin(t*2+0.5)*5);
+    const p = Math.sin(t*3);
+    setRot("L_upper_arm", p*20, 0, 15+p*15);
+    setRot("R_upper_arm", -p*20, 0, -15+p*15);
+    setRot("L_forearm", -Math.abs(p)*20, 0, 0);
+    setRot("R_forearm", -Math.abs(p)*20, 0, 0);
+    const s = Math.sin(t*2);
+    setRot("L_thigh", s*18, 0, 0);
+    setRot("L_knee", -Math.max(0,-s)*25, 0, 0);
+    setRot("R_knee", -s*18, 0, 0);
+    setRot("R_shin", -Math.max(0,s)*25, 0, 0);
+    setRot("face", Math.sin(t*4)*5, Math.sin(t*2)*5, 0);
+  },
+};
+
+// ═══════════════════════════════════════════════════════════════════════
+// UI
+// ═══════════════════════════════════════════════════════════════════════
+
+function getLabel(cid) {
+  return skeleton[String(cid)]?.label || skeletonLabels[String(cid)] || `part_${cid}`;
+}
+
+function buildControls() {
+  const list = document.getElementById('parts-list');
+  function addPart(cid, depth) {
+    const node = skeleton[cid];
+    const info = meta.communities[cid];
+    if (!info) return;
+    const label = getLabel(cid);
+    const div = document.createElement('div');
+    div.className = 'part';
+    div.innerHTML = `
+      <div class="part-header" onclick="this.parentElement.classList.toggle('open')">
+        <span style="color:#555">${'\u00b7'.repeat(depth)}</span>
+        <div class="part-swatch" style="background:#777"></div>
+        <span class="part-name">${label}</span>
+        <span class="part-count">${info.count}</span>
+      </div>
+      <div class="sliders">
+        ${sliderHTML(cid,'rx','Rx')}
+        ${sliderHTML(cid,'ry','Ry')}
+        ${sliderHTML(cid,'rz','Rz')}
+      </div>`;
+    list.appendChild(div);
+    for (const child of node.children) addPart(String(child), depth+1);
+  }
+  addPart(String(rootCid), 0);
+}
+
+function sliderHTML(cid, axis, label) {
+  return `<div class="slider-row">
+    <label>${label}</label>
+    <input type="range" min="-90" max="90" value="0" step="1"
+      data-cid="${cid}" data-axis="${axis}"
+      oninput="onSlider('${cid}','${axis}',this.value); this.nextElementSibling.textContent=this.value+'\u00b0'">
+    <span class="val">0\u00b0</span>
+  </div>`;
+}
+
+function onSlider(cid, axis, val) {
+  partRotations[cid][axis] = parseFloat(val);
+  needsPoseUpdate = true;
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+loadData();
+</script>
+</body>
+</html>
